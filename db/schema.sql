@@ -76,20 +76,19 @@ CREATE TABLE IF NOT EXISTS location_stock (      -- current on hand (Excel "Loca
 );
 
 -- Monthly history. "month" is the first day of the month the figures describe.
--- Sales are held by REGION (the SNO sales extracts have no warehouse column).
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='sales_monthly')
-     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='sales_monthly' AND column_name='region') THEN
-    DROP TABLE sales_monthly;      -- old location-keyed layout
+     AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='sales_monthly' AND column_name='location_code') THEN
+    DROP TABLE sales_monthly;      -- region-keyed layout used briefly before the sales extracts were provided by warehouse
   END IF;
 END $$;
 CREATE TABLE IF NOT EXISTS sales_monthly (
     product_code  text NOT NULL REFERENCES product_master(product_code) ON DELETE CASCADE,
-    region        text NOT NULL,
+    location_code text NOT NULL REFERENCES locations(code) ON DELETE CASCADE,
     month         date NOT NULL,
     qty numeric(14,2), revenue numeric(14,2), gm numeric(14,2),
     transactions integer, customers integer,
-    PRIMARY KEY (product_code, region, month)
+    PRIMARY KEY (product_code, location_code, month)
 );
 CREATE INDEX IF NOT EXISTS sales_monthly_month_idx ON sales_monthly(month);
 
@@ -97,9 +96,16 @@ CREATE TABLE IF NOT EXISTS inventory_monthly (
     product_code  text NOT NULL REFERENCES product_master(product_code) ON DELETE CASCADE,
     location_code text NOT NULL REFERENCES locations(code) ON DELETE CASCADE,
     month         date NOT NULL,
-    avg_qty numeric(14,2), avg_value numeric(14,2), osa_days numeric(8,2),
+    avg_qty numeric(14,2),            -- Mth Ave SOH Qty
+    avg_value numeric(14,2), osa_days numeric(8,2),
+    start_qty numeric(14,2),          -- Start Mth SOH Qty
+    end_qty   numeric(14,2),          -- End Mth SOH Qty
+    oos_events integer,               -- # OOS events (runs of days at/below zero that begin in the month)
+    oos_days   integer,               -- # OOS days
     PRIMARY KEY (product_code, location_code, month)
 );
+ALTER TABLE inventory_monthly ADD COLUMN IF NOT EXISTS start_qty numeric(14,2), ADD COLUMN IF NOT EXISTS end_qty numeric(14,2),
+    ADD COLUMN IF NOT EXISTS oos_events integer, ADD COLUMN IF NOT EXISTS oos_days integer;
 
 -- kind: 'retained' = forecast that was retained at the time (history), 'current' = current system forecast
 CREATE TABLE IF NOT EXISTS forecast_monthly (

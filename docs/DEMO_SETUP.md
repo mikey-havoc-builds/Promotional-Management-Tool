@@ -31,7 +31,9 @@ To load the **real data** (BIS, SNO_ sales files and Promo_Hist), first build th
 
 ```bash
 pip install -r requirements-data.txt
-python data_build/build_seed.py --src "C:\Users\user\OneDrive\Documents\PromoMgmt\Data_Tables"
+python data_build/daily_inv.py "C:\...\Data_Tables\Daily_Inv_2025.xlsb" inv2025.csv.gz     # ~20 min each
+python data_build/daily_inv.py "C:\...\Data_Tables\Daily_Inv_2026.xlsb" inv2026.csv.gz
+python data_build/build_seed.py --src "C:\Users\user\OneDrive\Documents\PromoMgmt\Data_Tables" --inv inv2025.csv.gz inv2026.csv.gz
 docker compose run --rm web python -m app.seed
 ```
 

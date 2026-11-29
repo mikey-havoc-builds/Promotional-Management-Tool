@@ -8,7 +8,9 @@ METRICS = ("qty", "rev", "gm", "soh")
 
 def _blank():
     return {k: 0.0 for k in ("ly_qty", "ly_rev", "ly_gm", "promo_qty", "promo_rev", "promo_gm", "act_qty", "act_rev",
-                             "act_gm", "ly_soh", "promo_soh", "act_soh")}
+                             "act_gm", "ly_soh", "promo_soh", "act_soh",
+                             "ly_start", "ly_end", "ly_oos_events", "ly_oos_days",
+                             "act_start", "act_end", "act_oos_events", "act_oos_days")}
 
 
 def build(cur, month, window=1, l1=None, vendor=None, owner=None, hotspot=None, level="product"):
@@ -37,18 +39,20 @@ def build(cur, month, window=1, l1=None, vendor=None, owner=None, hotspot=None, 
         return empty
 
     ly_months = [add_months(m, -12) for m in months]
-    cur.execute("""SELECT product_code, region, month, qty, revenue, gm FROM sales_monthly
+    cur.execute("""SELECT product_code, location_code, month, qty, revenue, gm FROM sales_monthly
                    WHERE product_code = ANY(%s) AND month = ANY(%s)""", (codes, ly_months + months))
     sales = defaultdict(lambda: {"qty": 0.0, "rev": 0.0, "gm": 0.0})
     for r in cur.fetchall():
-        k = (r["product_code"], r["region"], r["month"])
+        k = (r["product_code"], r["location_code"], r["month"])
         sales[k] = {"qty": n(r["qty"]), "rev": n(r["revenue"]), "gm": n(r["gm"])}
-    cur.execute("""SELECT i.product_code, COALESCE(l.region,'') AS region, i.month, SUM(i.avg_qty) AS avg_qty FROM inventory_monthly i
-                   JOIN locations l ON l.code=i.location_code WHERE l.warehouse_type='Retail'
-                   AND i.product_code = ANY(%s) AND i.month = ANY(%s) GROUP BY 1,2,3""", (codes, ly_months + months))
-    inv = defaultdict(float)
+    cur.execute("""SELECT i.product_code, i.location_code, i.month, i.avg_qty, i.start_qty, i.end_qty, i.oos_events, i.oos_days
+                   FROM inventory_monthly i JOIN locations l ON l.code=i.location_code WHERE l.warehouse_type='Retail'
+                   AND i.product_code = ANY(%s) AND i.month = ANY(%s)""", (codes, ly_months + months))
+    inv = defaultdict(lambda: {"avg": 0.0, "start": 0.0, "end": 0.0, "ev": 0.0, "days": 0.0})
     for r in cur.fetchall():
-        inv[(r["product_code"], r["region"], r["month"])] = n(r["avg_qty"])
+        inv[(r["product_code"], r["location_code"], r["month"])] = {
+            "avg": n(r["avg_qty"]), "start": n(r["start_qty"]), "end": n(r["end_qty"]),
+            "ev": n(r["oos_events"]), "days": n(r["oos_days"])}
 
     sale_locs = defaultdict(set)
     for (p, l, m) in list(sales) + list(inv):
@@ -76,8 +80,16 @@ def build(cur, month, window=1, l1=None, vendor=None, owner=None, hotspot=None, 
                 pl = per_loc[l]
                 pl["ly_qty"] += s_ly["qty"]; pl["ly_rev"] += s_ly["rev"]; pl["ly_gm"] += s_ly["gm"]
                 pl["act_qty"] += s_act["qty"]; pl["act_rev"] += s_act["rev"]; pl["act_gm"] += s_act["gm"]
-                pl["ly_soh"] += inv[(code, l, lm)] / len(months)
-                pl["act_soh"] += inv[(code, l, m)] / len(months)
+                i_ly, i_act = inv[(code, l, lm)], inv[(code, l, m)]
+                pl["ly_soh"] += i_ly["avg"] / len(months)
+                pl["act_soh"] += i_act["avg"] / len(months)
+                # start of the window = first month's start, end = last month's end; OOS adds up over the months
+                if idx == 0:
+                    pl["ly_start"] += i_ly["start"]; pl["act_start"] += i_act["start"]
+                if idx == len(months) - 1:
+                    pl["ly_end"] += i_ly["end"]; pl["act_end"] += i_act["end"]
+                pl["ly_oos_events"] += i_ly["ev"]; pl["ly_oos_days"] += i_ly["days"]
+                pl["act_oos_events"] += i_act["ev"]; pl["act_oos_days"] += i_act["days"]
         # promo forecast: month 1 = saved promo figures, month 2 = LY of month 2
         ly_tot = {k: sum(per_loc[l][k] for l in locs) for k in ("ly_qty", "ly_rev", "ly_gm", "ly_soh")}
         m2 = {"qty": 0.0, "rev": 0.0, "gm": 0.0}

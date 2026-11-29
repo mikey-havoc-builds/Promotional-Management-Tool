@@ -33,15 +33,18 @@ def load(seed_dir, workbook=None):
         cur.execute("""CREATE TEMP TABLE p_bis (product_code text, description text, l1 text, l2 text, l3 text, vendor text,
                        national_price numeric, cost_price numeric, moq numeric, variant_count int) ON COMMIT DROP""")
         copy_csv(cur, seed / "products_bis.csv.gz", "p_bis")
-        cur.execute("""CREATE TEMP TABLE p_sales (product_code text, description text, l1 text, l2 text, l3 text, vendor text) ON COMMIT DROP""")
+        cur.execute("""CREATE TEMP TABLE p_sales (product_code text) ON COMMIT DROP""")
         copy_csv(cur, seed / "products_sales.csv.gz", "p_sales")
         cur.execute("""CREATE TEMP TABLE p_hist (product_code text, product_name text, l1 text, l2 text, l3 text, vendor text,
                        classification text, product_owner text, national_price numeric, vendor_cost numeric, promo_month date) ON COMMIT DROP""")
         copy_csv(cur, seed / "products_history.csv.gz", "p_hist")
         cur.execute("""INSERT INTO product_master(product_code,description,l1,l2,l3,vendor,national_price,cost_price,moq,variant_count)
                        SELECT product_code,description,l1,l2,l3,vendor,national_price,cost_price,moq::int,variant_count FROM p_bis""")
-        cur.execute("""INSERT INTO product_master(product_code,description,l1,l2,l3,vendor)
-                       SELECT product_code,description,l1,l2,l3,vendor FROM p_sales ON CONFLICT DO NOTHING""")
+        cur.execute("INSERT INTO product_master(product_code) SELECT product_code FROM p_sales ON CONFLICT DO NOTHING")
+        if (seed / "inventory_monthly.csv.gz").exists():
+            cur.execute("CREATE TEMP TABLE p_inv (product_code text, location_code text, month date, start_qty numeric, end_qty numeric, avg_qty numeric, oos_events int, oos_days int) ON COMMIT DROP")
+            copy_csv(cur, seed / "inventory_monthly.csv.gz", "p_inv")
+            cur.execute("INSERT INTO product_master(product_code) SELECT DISTINCT product_code FROM p_inv ON CONFLICT DO NOTHING")
         cur.execute("""INSERT INTO product_master(product_code,description,l1,l2,l3,vendor,national_price,cost_price)
                        SELECT product_code,product_name,l1,l2,l3,vendor,national_price,vendor_cost FROM p_hist ON CONFLICT DO NOTHING""")
         # owner / classification only exist in the promotion history (latest value per product)
@@ -57,13 +60,18 @@ def load(seed_dir, workbook=None):
                  ["product_code", "location_code", "range_type", "replen_method", "stopped_for_purchase", "open_for_replen",
                   "planning_floor", "main_warehouse", "supply_tier"])
         copy_csv(cur, seed / "location_stock.csv.gz", "location_stock", ["product_code", "location_code", "on_hand_qty", "on_hand_value"])
-        copy_csv(cur, seed / "sales_monthly.csv.gz", "sales_monthly", ["product_code", "region", "month", "qty", "revenue", "gm", "customers"])
+        copy_csv(cur, seed / "sales_monthly.csv.gz", "sales_monthly",
+                 ["product_code", "location_code", "month", "qty", "revenue", "gm", "transactions", "customers"])
+        if (seed / "inventory_monthly.csv.gz").exists():
+            cur.execute("""INSERT INTO inventory_monthly(product_code,location_code,month,start_qty,end_qty,avg_qty,oos_events,oos_days)
+                           SELECT product_code,location_code,month,start_qty,end_qty,avg_qty,oos_events,oos_days FROM p_inv
+                           WHERE location_code IN (SELECT code FROM locations)""")
         with gzip.open(seed / "promotions_history.csv.gz", "rt") as f:
             cols = f.readline().strip().split(",")
         copy_csv(cur, seed / "promotions_history.csv.gz", "promotions", cols)
         cur.execute("""SELECT (SELECT count(*) FROM product_master) products, (SELECT count(*) FROM locations) locations,
                        (SELECT count(*) FROM replen_settings) replen, (SELECT count(*) FROM location_stock) stock,
-                       (SELECT count(*) FROM sales_monthly) sales, (SELECT count(*) FROM promotions) promotions""")
+                       (SELECT count(*) FROM sales_monthly) sales, (SELECT count(*) FROM inventory_monthly) inventory, (SELECT count(*) FROM promotions) promotions""")
         counts = cur.fetchone()
         con.commit()
     return counts

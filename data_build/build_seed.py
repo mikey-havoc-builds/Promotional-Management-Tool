@@ -2,7 +2,8 @@
 
 Source files (all in one folder, e.g. PromoMgmt/Data_Tables):
     BIS.xlsb                      current stock / range / replen snapshot, one row per product variant x warehouse
-    SNO_Qty / SNO_Revenue / SNO_GM / SNO_Cust .xlsb    monthly sales pivots by product x region
+    SNO_Sales_Qty / _Rev / _GM / _Txns / _Cust .xlsb   monthly sales by product variant x warehouse code
+    Daily_Inv_2025 / 2026 .xlsb   daily on hand - roll these up first with data_build/daily_inv.py (see README)
     Promo_Hist.xlsx               the promotions "Database" sheet
 
 Usage:  python data_build/build_seed.py --src <Data_Tables folder> [--out data/seed] [--cache /tmp/xlsb_cache]
@@ -11,8 +12,15 @@ The big .xlsb files are streamed to gzip CSV first (cached in --cache so re-runs
 import argparse, csv, gzip, pathlib, re, sys
 import pandas as pd
 
-CDC_CODES = {"National 3PL DC Hamilton": "155-4008",       # North Island CDC
-             "National 3PL DC Christchurch": "155-4007"}   # South Island CDC
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def warehouse_codes():
+    """store code -> name (from the Promo Sheets Hotspots tab) and BIS warehouse name -> store code.
+    265-xxxx = retail branch ('Retail <name>' in BIS); 155-4007 / 155-4008 = the South / North Island CDCs."""
+    df = pd.read_csv(HERE / "warehouse_codes.csv", dtype=str)
+    n2c = {(n if c.startswith("155") else "Retail " + n): c for c, n in zip(df.code, df.name)}
+    return df, n2c
 RANGE_RANK = {"Core Range": 4, "Local Range": 3, "Planned Range": 2, "Not Ranged": 1}
 
 
@@ -38,7 +46,7 @@ def clean_code(s):
 
 
 def is_cdc(name, ltype):
-    if name in CDC_CODES:
+    if name.startswith("National 3PL DC"):
         return True
     if ltype != "CDC / Mill / Other":
         return False
@@ -63,7 +71,8 @@ def build_bis(src_csv, out):
     wh.loc[wh["Location Type"] == "Retail", "warehouse_type"] = "Retail"
     wh.loc[[is_cdc(n, t) for n, t in zip(wh["Warehouse"], wh["Location Type"])], "warehouse_type"] = "CDC"
     wh = wh[wh["warehouse_type"].notna()]
-    wh["code"] = wh["Warehouse"].map(lambda n: CDC_CODES.get(n, n))
+    _, n2c = warehouse_codes()
+    wh["code"] = wh["Warehouse"].map(lambda n: n2c.get(n, n))          # branches without a store code keep their name as the code
     wh["name"] = wh["Warehouse"].str.replace(r"^Retail ", "", regex=True)
     wh["region"] = wh["Region Name"]
     # a CDC with no region of its own takes the region of the branches it supplies
@@ -120,60 +129,46 @@ def build_bis(src_csv, out):
     return pm
 
 
-def read_pivot(path, dim_cols, first_month_col):
-    raw = pd.read_csv(path, dtype=str, header=None, low_memory=False)
-    hdr = raw.index[raw[4] == "L1_CATEGORY_NAME"][0]
-    months = {}
-    for c in range(first_month_col, raw.shape[1]):
-        v = pd.to_numeric(raw.iat[hdr, c], errors="coerce")
-        if pd.notna(v):
-            months[c] = (pd.Timestamp("1899-12-30") + pd.Timedelta(days=int(v))).date()
-    df = raw.iloc[hdr + 1:, 4:first_month_col].copy()
-    df.columns = dim_cols
-    vals = raw.iloc[hdr + 1:, list(months)].apply(pd.to_numeric, errors="coerce")
-    vals.columns = list(months.values())
-    df = pd.concat([df, vals], axis=1)
-    df = df[df["region"].notna() & df["name"].notna() & ~df["l1"].fillna("").str.contains("Grand Total|Total", regex=True)]
-    return df, list(months.values())
+def read_flat(path, val, codes, log=print):
+    """SNO_Sales_*.xlsb: PRODUCT_SK (variant), WAREHOUSE_SK (store code), then one column per month ('2025-01-01').
+    Returns product x warehouse x month with variants added together."""
+    from pyxlsb import open_workbook
+    rows, hdr = [], None
+    with open_workbook(str(path)) as wb, wb.get_sheet(1) as sh:
+        for row in sh.rows(sparse=False):
+            v = [c.v for c in row]
+            if hdr is None:
+                hdr = [str(x).strip("'") for x in v]
+                continue
+            if v[0] and v[1] in codes:
+                rows.append(v)
+    df = pd.DataFrame(rows, columns=hdr)
+    df["product_code"] = df[hdr[0]].astype(str).str.split(" ").str[0]
+    df = df.rename(columns={hdr[1]: "location_code"}).drop(columns=[hdr[0]])
+    m = df.melt(id_vars=["product_code", "location_code"], var_name="month", value_name=val)
+    m[val] = pd.to_numeric(m[val], errors="coerce")
+    m = m[m[val].notna() & (m[val] != 0)]
+    return m.groupby(["product_code", "location_code", "month"], as_index=False)[val].sum()
 
 
-def melt(df, months, val):
-    keys = [c for c in ("l1", "l2", "l3", "vendor", "region", "name", "product_code") if c in df.columns]
-    m = df.melt(id_vars=keys, value_vars=months, var_name="month", value_name=val).dropna(subset=[val])
-    return m
-
-
-def build_sales(src_dir, cache, out, pm_bis):
-    dims = ["l1", "l2", "l3", "vendor", "region", "name", "product_code"]
-    parts = {}
-    meta = []
-    for val, f in (("qty", "SNO_Qty"), ("revenue", "SNO_Revenue"), ("gm", "SNO_GM")):
-        df, months = read_pivot(cached_csv(pathlib.Path(src_dir) / f"{f}.xlsb", cache), dims, 11)
-        df = df[df["product_code"].notna()]
-        df["product_code"] = clean_code(df["product_code"])
-        meta.append(df[["product_code", "name", "l1", "l2", "l3", "vendor"]].drop_duplicates("product_code"))
-        m = melt(df, months, val)
-        parts[val] = m.groupby(["product_code", "region", "month"], as_index=False)[val].sum()
-        print(f, "rows", len(parts[val]), "months", min(months), "->", max(months))
-    s = parts["qty"]
-    for k in ("revenue", "gm"):
-        s = s.merge(parts[k], on=["product_code", "region", "month"], how="outer")
-    meta = pd.concat(meta).drop_duplicates("product_code")
-    # customers: the extract has no product number, so match on product name + vendor + region
-    cdims = ["l1", "l2", "l3", "vendor", "region", "name"]
-    cdf, cmonths = read_pivot(cached_csv(pathlib.Path(src_dir) / "SNO_Cust.xlsb", cache), cdims, 10)
-    cm = melt(cdf, cmonths, "customers").groupby(["vendor", "region", "name", "month"], as_index=False)["customers"].sum()
-    key = meta.assign(n=meta.groupby(["vendor", "name"]).product_code.transform("count"))
-    uniq = key[key.n == 1][["vendor", "name", "product_code"]]
-    cm = cm.merge(uniq, on=["vendor", "name"], how="left")
-    print("customer rows matched to a product:", int(cm.product_code.notna().sum()), "of", len(cm))
-    cm = cm.dropna(subset=["product_code"]).groupby(["product_code", "region", "month"], as_index=False)["customers"].sum()
-    s = s.merge(cm, on=["product_code", "region", "month"], how="left")
+def build_sales(src_dir, out):
+    cdf, _ = warehouse_codes()
+    codes = set(cdf.code)
+    src = pathlib.Path(src_dir)
+    s = None
+    for val, f in (("qty", "SNO_Sales_Qty"), ("revenue", "SNO_Sales_Rev"), ("gm", "SNO_Sales_GM"),
+                   ("transactions", "SNO_Sales_Txns"), ("customers", "SNO_Sales_Cust")):
+        d = read_flat(src / f"{f}.xlsb", val, codes)
+        print(f, "rows", len(d), "months", d.month.min(), "->", d.month.max(), flush=True)
+        s = d if s is None else s.merge(d, on=["product_code", "location_code", "month"], how="outer")
     s = s[(s[["qty", "revenue", "gm"]].fillna(0) != 0).any(axis=1)]
-    s["customers"] = s["customers"].round().astype("Int64")
-    s["qty"] = s["qty"].round(2); s["revenue"] = s["revenue"].round(2); s["gm"] = s["gm"].round(2)
+    for c in ("transactions", "customers"):
+        s[c] = s[c].round().astype("Int64")
+    for c in ("qty", "revenue", "gm"):
+        s[c] = s[c].round(2)
     s.to_csv(out / "sales_monthly.csv.gz", index=False)
-    meta.rename(columns={"name": "description"}).to_csv(out / "products_sales.csv.gz", index=False)
+    # products that sell but are not in BIS still need a master row (the loader inserts stubs)
+    pd.DataFrame({"product_code": sorted(s.product_code.unique())}).to_csv(out / "products_sales.csv.gz", index=False)
     print("sales rows", len(s))
 
 
@@ -219,10 +214,16 @@ if __name__ == "__main__":
     ap.add_argument("--src", required=True)
     ap.add_argument("--out", default=str(pathlib.Path(__file__).resolve().parents[1] / "data" / "seed"))
     ap.add_argument("--cache", default="/tmp/xlsb_cache")
+    ap.add_argument("--inv", nargs="*", default=[], help="monthly SOH/OOS files made by data_build/daily_inv.py (one per year)")
     a = ap.parse_args()
     out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)
     pathlib.Path(a.cache).mkdir(parents=True, exist_ok=True)
     src = pathlib.Path(a.src)
     pm = build_bis(cached_csv(src / "BIS.xlsb", a.cache), out)
-    build_sales(src, a.cache, out, pm)
+    build_sales(src, out)
     build_hist(src / "Promo_Hist.xlsx", out)
+    if a.inv:
+        inv = pd.concat([pd.read_csv(f, dtype={"product_code": str}) for f in a.inv])
+        inv = inv.drop_duplicates(["product_code", "location_code", "month"], keep="last")
+        inv.to_csv(out / "inventory_monthly.csv.gz", index=False)
+        print("inventory rows", len(inv))

@@ -129,3 +129,16 @@ def test_position_hotspot_uses_type_for_calcs(client):
     assert client.post("/api/preview", json={**BASE, "product_code": "def", "hotspot": "Aisle End - Hotspot 1"}).json()["skus_in_hotspot"] == 1
     rows = {x["name"]: x for x in client.get("/api/hotspots", params={"month": "2026-12-01"}).json()["rows"]}
     assert rows["Aisle End - Hotspot 3"]["used"] == 1
+
+
+def test_dashboard_soh_and_oos(client):
+    import os, psycopg
+    with psycopg.connect(os.environ["DATABASE_URL"]) as c:
+        c.execute("DELETE FROM inventory_monthly WHERE product_code='abc' AND month IN ('2026-12-01','2025-12-01')")
+        c.execute("""INSERT INTO inventory_monthly(product_code,location_code,month,avg_qty,start_qty,end_qty,oos_events,oos_days) VALUES
+                     ('abc','123','2026-12-01',8,10,4,2,5), ('abc','123','2025-12-01',6,7,3,1,9)""")
+        c.commit()
+    client.post("/api/promotions", json=BASE)
+    t = client.get("/api/dashboard", params={"month": "2026-12-01"}).json()["totals"]
+    assert (t["act_start"], t["act_end"], t["act_soh"], t["act_oos_events"], t["act_oos_days"]) == (10, 4, 8, 2, 5)
+    assert (t["ly_start"], t["ly_end"], t["ly_soh"], t["ly_oos_events"], t["ly_oos_days"]) == (7, 3, 6, 1, 9)
